@@ -25,6 +25,9 @@ HEADERS = {
     "x-apisports-key": API_KEY,
 }
 
+# Boş bırakılırsa veya ALL_LEAGUES = True yapılırsa o gün API'deki TÜM ligler taranır.
+# Belirli liglere sabitlemek istersen {203: "🇹🇷 Süper Lig", 39: "🏴󠁧󠁢󠁥󠁮󠁧󠁿 Premier League"} şeklinde doldurabilirsin.
+ALL_LEAGUES = True
 LEAGUES = {
     203: "🇹🇷 Süper Lig",
     39: "🏴󠁧󠁢󠁥󠁮󠁧󠁿 Premier League",
@@ -51,7 +54,7 @@ def cached_get(endpoint: str, params: dict, ttl: int = CACHE_TTL) -> dict:
     if key in CACHE and now - CACHE[key][0] < ttl:
         return CACHE[key][1]
     url = f"{BASE_URL}/{endpoint}"
-    resp = requests.get(url, headers=HEADERS, params=params, timeout=20)
+    resp = requests.get(url, headers=HEADERS, params=params, timeout=25)
     resp.raise_for_status()
     data = resp.json()
     CACHE[key] = (now, data)
@@ -116,22 +119,27 @@ def get_team_averages(team_id: int, league_id: int, season: int) -> tuple[float,
         if played >= 3:
             return gf_total / played, ga_total / played
     except Exception as exc:
-        logger.warning("İstatistik alınamadı (team=%s): %s", team_id, exc)
+        logger.warning("İstatistik alınamadı (team=%s, league=%s, season=%s): %s", team_id, league_id, season, exc)
     return 1.35, 1.15
 
 
 def analyze_fixture(fixture_item: dict) -> dict | None:
     try:
-        league_id = fixture_item["league"]["id"]
-        league_name = LEAGUES.get(league_id, fixture_item["league"].get("name", "Lig"))
-        season = fixture_item["league"].get("season") or get_season_year()
+        league_info = fixture_item.get("league", {})
+        league_id = league_info.get("id")
+        country_name = league_info.get("country", "")
+        raw_league_name = league_info.get("name", "Lig")
+        league_name = LEAGUES.get(league_id, f"{country_name} - {raw_league_name}".strip(" -"))
+        season = league_info.get("season") or get_season_year()
 
-        home_id = fixture_item["teams"]["home"]["id"]
-        away_id = fixture_item["teams"]["away"]["id"]
-        home_name = fixture_item["teams"]["home"]["name"]
-        away_name = fixture_item["teams"]["away"]["name"]
+        home_info = fixture_item.get("teams", {}).get("home", {})
+        away_info = fixture_item.get("teams", {}).get("away", {})
+        home_id = home_info.get("id")
+        away_id = away_info.get("id")
+        home_name = home_info.get("name", "Ev Sahibi")
+        away_name = away_info.get("name", "Deplasman")
 
-        date_str = fixture_item["fixture"].get("date", "")
+        date_str = fixture_item.get("fixture", {}).get("date", "")
         ko_time = date_str[11:16] if len(date_str) >= 16 else "--:--"
 
         h_gf, h_ga = get_team_averages(home_id, league_id, season)
@@ -161,24 +169,60 @@ def analyze_fixture(fixture_item: dict) -> dict | None:
         return None
 
 
-def fetch_analyzed_matches(target_date: str) -> list[dict]:
+def fetch_analyzed_matches(target_date: str, limit: int = 20) -> list[dict]:
     results = []
     season = get_season_year()
-    for league_id in LEAGUES:
+
+    if ALL_LEAGUES or not LEAGUES:
         try:
-            data = cached_get(
-                "fixtures",
-                {"date": target_date, "league": league_id, "season": season},
-            )
+            data = cached_get("fixtures", {"date": target_date})
+            errors = data.get("errors")
             fixtures = data.get("response", [])
-            for item in fixtures[:6]:
+            logger.info(
+                "API tüm ligler | tarih=%s | toplam_maç=%s | errors=%s",
+                target_date,
+                len(fixtures),
+                errors,
+            )
+            for item in fixtures[:limit]:
                 analyzed = analyze_fixture(item)
                 if analyzed:
                     results.append(analyzed)
         except Exception as exc:
-            logger.warning("Lig çekme hatası (%s): %s", league_id, exc)
+            logger.warning("Tüm ligler çekme hatası (%s): %s", target_date, exc)
+    else:
+        for league_id, league_name in LEAGUES.items():
+            try:
+                data = cached_get(
+                    "fixtures",
+                    {"date": target_date, "league": league_id, "season": season},
+                )
+                errors = data.get("errors")
+                fixtures = data.get("response", [])
+                logger.info(
+                    "API lig yanıtı | lig=%s (%s) | tarih=%s | sezon=%s | maç_sayısı=%s | errors=%s",
+                    league_name,
+                    league_id,
+                    target_date,
+                    season,
+                    len(fixtures),
+                    errors,
+                )
+                for item in fixtures[:6]:
+                    analyzed = analyze_fixture(item)
+                    if analyzed:
+                        results.append(analyzed)
+            except Exception as exc:
+                logger.warning("Lig çekme hatası (%s): %s", league_id, exc)
+
     results.sort(key=lambda x: x["best_prob"], reverse=True)
     return results
+
+
+def get_scope_label() -> str:
+    if ALL_LEAGUES or not LEAGUES:
+        return "Tüm Ligler"
+    return ", ".join(LEAGUES.values())
 
 
 def build_main_keyboard() -> InlineKeyboardMarkup:
@@ -193,6 +237,7 @@ def build_main_keyboard() -> InlineKeyboardMarkup:
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = (
         "⚽ *Futbol İstatistik & Olasılık Analiz Botu*\n\n"
+        f"Kapsam: *{get_scope_label()}*\n"
         "Poisson dağılım modeli ve takım istatistikleriyle maç olasılıklarını hesaplar.\n"
         "_Not: Çıktılar istatistiksel olasılık tahminidir, kesin sonuç garantisi vermez._"
     )
@@ -203,14 +248,15 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     query = update.callback_query
     await query.answer()
     action = query.data
+    scope_text = get_scope_label()
 
     if action == "combo_tomorrow":
         tomorrow = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
-        await query.edit_message_text(f"⏳ *{tomorrow}* için maçlar analiz ediliyor...", parse_mode="Markdown")
-        matches = fetch_analyzed_matches(tomorrow)
+        await query.edit_message_text(f"⏳ *{tomorrow}* için ({scope_text}) maçlar analiz ediliyor...", parse_mode="Markdown")
+        matches = fetch_analyzed_matches(tomorrow, limit=24)
         if not matches:
             await query.edit_message_text(
-                f"ℹ️ *{tomorrow}* tarihinde seçili liglerde analiz edilecek maç bulunamadı.",
+                f"ℹ️ *{tomorrow}* tarihinde ({scope_text}) analiz edilecek maç bulunamadı.",
                 reply_markup=build_main_keyboard(),
                 parse_mode="Markdown",
             )
@@ -226,20 +272,20 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     elif action == "today_matches":
         today = datetime.now().strftime("%Y-%m-%d")
-        await query.edit_message_text(f"⏳ *{today}* maçları taranıyor...", parse_mode="Markdown")
-        matches = fetch_analyzed_matches(today)
+        await query.edit_message_text(f"⏳ *{today}* ({scope_text}) maçları taranıyor...", parse_mode="Markdown")
+        matches = fetch_analyzed_matches(today, limit=24)
         if not matches:
             await query.edit_message_text(
-                f"ℹ️ *{today}* tarihinde seçili liglerde maç bulunamadı.",
+                f"ℹ️ *{today}* tarihinde ({scope_text}) maç bulunamadı.",
                 reply_markup=build_main_keyboard(),
                 parse_mode="Markdown",
             )
             return
         lines = [f"📅 *Bugünün Öne Çıkan Analizleri ({today})*\n"]
-        for m in matches[:6]:
+        for m in matches[:8]:
             p = m["probs"]
             lines.append(
-                f"• *{m['home']} - {m['away']}* ({m['time']})\n"
+                f"• *{m['home']} - {m['away']}* ({m['time']} | {m['league']})\n"
                 f"  1: %{p['home']} | X: %{p['draw']} | 2: %{p['away']} → *{m['best_pick']}*"
             )
         await query.edit_message_text("\n".join(lines), reply_markup=build_main_keyboard(), parse_mode="Markdown")
@@ -247,20 +293,20 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     elif action == "goals_picks":
         today = datetime.now().strftime("%Y-%m-%d")
         await query.edit_message_text("⏳ Gol ve KG VAR olasılıkları hesaplanıyor...", parse_mode="Markdown")
-        matches = fetch_analyzed_matches(today)
+        matches = fetch_analyzed_matches(today, limit=24)
         if not matches:
             await query.edit_message_text(
-                "ℹ️ Bugün için gol istatistiği bulunamadı.",
+                f"ℹ️ *{today}* ({scope_text}) için gol istatistiği bulunamadı.",
                 reply_markup=build_main_keyboard(),
                 parse_mode="Markdown",
             )
             return
-        ranked = sorted(matches, key=lambda x: max(x["probs"]["over25"], x["probs"]["btts"]), reverse=True)[:5]
+        ranked = sorted(matches, key=lambda x: max(x["probs"]["over25"], x["probs"]["btts"]), reverse=True)[:6]
         lines = ["⚽ *2.5 Üst & KG VAR Olasılıkları*\n"]
         for m in ranked:
             p = m["probs"]
             lines.append(
-                f"• *{m['home']} - {m['away']}* ({m['time']})\n"
+                f"• *{m['home']} - {m['away']}* ({m['time']} | {m['league']})\n"
                 f"  2.5 Üst: *%{p['over25']}* | KG VAR: *%{p['btts']}*"
             )
         await query.edit_message_text("\n".join(lines), reply_markup=build_main_keyboard(), parse_mode="Markdown")
