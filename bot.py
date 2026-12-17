@@ -12,6 +12,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from PIL import Image, ImageDraw, ImageFont
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import Conflict, NetworkError, TimedOut
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -26,6 +27,7 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 API_KEY = os.environ.get("API_KEY", "").strip()
@@ -708,7 +710,7 @@ def build_smart_fallback_answer(text: str, fixture_context: str) -> str:
 
     return (
         "Şu an yapay zekâ servisine ulaşamadım kanka ama soruna yanıt vermeye hazırım. "
-        "Render'da `GEMINI_API_KEY` değerinin doğru ve aktif olduğundan emin olup soruyu tekrar yazabilirsin."
+        "Ortam değişkenlerinde `GEMINI_API_KEY` değerinin doğru ve aktif olduğundan emin olup soruyu tekrar yazabilirsin."
     )
 
 
@@ -744,6 +746,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
+    if not query:
+        return
     await query.answer()
     user_id = query.from_user.id
     data = query.data or ""
@@ -874,16 +878,26 @@ async def text_chat_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     await update.message.reply_text(fallback, parse_mode="Markdown")
 
 
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    err = context.error
+    if isinstance(err, Conflict):
+        logger.warning("Telegram Conflict: Aynı BOT_TOKEN ile başka bir polling örneği açık olabilir.")
+        return
+    if isinstance(err, (TimedOut, NetworkError)):
+        logger.warning("Geçici Telegram ağ/zaman aşımı: %s", err)
+        return
+    logger.exception("Beklenmeyen bot hatası: %s", err)
+
+
 def main() -> None:
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN ortam değişkeni bulunamadı.")
     start_port_server()
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_chat_handler))
+    app.add_error_handler(error_handler)
     logger.info("Bot başlatılıyor...")
     app.run_polling(drop_pending_updates=True)
 
