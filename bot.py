@@ -4,7 +4,6 @@ import io
 import json
 import logging
 import os
-import re
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -61,14 +60,6 @@ SAMPLE_PICKS = [
 ]
 
 SCORE_POOL = ["1-0", "2-0", "2-1", "1-1", "3-1", "0-1", "1-2", "2-2"]
-
-STOP_WORDS = {
-    "analiz", "analizi", "yap", "mac", "maç", "maci", "maçı",
-    "tam", "skor", "skoru", "soyle", "söyle", "tahmin", "tahmini",
-    "ver", "bugun", "bugün", "yarin", "yarın", "ne", "zaman", "kac", "kaç",
-    "ile", "icin", "için", "bana", "bir", "şu", "su", "bu", "nasil", "nasıl",
-    "demek", "nedir",
-}
 
 USER_CACHE: dict[int, dict] = {}
 USER_HISTORY: dict[int, list[dict]] = {}
@@ -720,6 +711,8 @@ async def text_chat_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 def main() -> None:
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN ortam değişkeni bulunamadı.")
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CallbackQueryHandler(callback_handler))
