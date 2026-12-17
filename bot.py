@@ -129,7 +129,6 @@ def build_welcome_banner(user_name: str) -> bytes:
     img = Image.new("RGB", (w, h), "#040914")
     draw = ImageDraw.Draw(img)
 
-    # Dış çerçeve
     draw.rounded_rectangle([18, 18, w - 18, h - 18], radius=24, outline="#16325c", width=3)
 
     font_header = _load_font(20, bold=True)
@@ -142,7 +141,6 @@ def build_welcome_banner(user_name: str) -> bytes:
     draw.text((48, 42), "MATRİXX_bOT", fill="#38bdf8", font=font_header)
     draw.text((710, 42), "@matrixxx_bot", fill="#64748b", font=font_sub)
 
-    # Yeşil karşılama kutusu
     draw.rounded_rectangle(
         [48, 86, w - 48, 255],
         radius=16,
@@ -157,7 +155,6 @@ def build_welcome_banner(user_name: str) -> bytes:
         clean_admin = f"admin {clean_admin}"
     draw.text((76, 162), clean_admin[:32], fill="#ffffff", font=font_admin)
 
-    # Alt iki bilgi kutusu
     draw.rounded_rectangle(
         [48, 282, 436, 442],
         radius=16,
@@ -193,7 +190,6 @@ def _date_str(offset_days: int = 0) -> str:
 
 
 def fetch_fixtures_by_date(date_str: str) -> tuple[list[dict], str | None]:
-    """Belirtilen tarih (YYYY-MM-DD) için maçları çeker."""
     if not API_KEY:
         return [], "API_KEY tanımlı değil."
 
@@ -426,7 +422,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_long_message(update, kombin_msg, reply_markup=MAIN_KEYBOARD)
         return
 
-    # Diğer tüm mesajlar doğrudan Yapay Zeka (Gemini) ile yanıtlanır
     reply = await asyncio.to_thread(
         ask_gemini,
         text,
@@ -448,7 +443,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------------------------------------------------------------------------
-# Kapanmaya Dayanıklı Ana Döngü
+# Kapanmaya Dayanıklı Ana Döngü (Her Turda Temiz Event Loop)
 # ---------------------------------------------------------------------------
 def run_bot_forever():
     if not BOT_TOKEN:
@@ -458,6 +453,8 @@ def run_bot_forever():
 
     delay = 3
     while True:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
         try:
             logger.info("MATRİXX_bOT başlatılıyor...")
             app = (
@@ -475,7 +472,11 @@ def run_bot_forever():
             app.add_error_handler(error_handler)
 
             logger.info("Polling başlatıldı — bot açık tutuluyor.")
-            app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+            app.run_polling(
+                drop_pending_updates=True,
+                allowed_updates=Update.ALL_TYPES,
+                stop_signals=None,
+            )
             logger.warning("Polling durdu; %s sn sonra yeniden başlatılacak.", delay)
         except Conflict as exc:
             logger.warning("Başka bir örnek çalışıyor olabilir (%s); %s sn bekleniyor...", exc, delay)
@@ -484,6 +485,12 @@ def run_bot_forever():
             break
         except Exception as exc:
             logger.error("Ana döngü hatası: %s — %s sn sonra yeniden açılıyor...", exc, delay, exc_info=exc)
+        finally:
+            try:
+                if not loop.is_closed():
+                    loop.close()
+            except Exception:
+                pass
 
         time.sleep(delay)
         delay = min(delay * 2, 30)
