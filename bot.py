@@ -33,10 +33,14 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 API_URL = "https://v3.football.api-sports.io/fixtures"
 
 GEMINI_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
+   GEMINI_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
     "gemini-flash-latest",
     "gemini-pro-latest",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+]
 ]
 
 TR_TZ = timezone(timedelta(hours=3))
