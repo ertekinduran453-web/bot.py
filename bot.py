@@ -1,9 +1,11 @@
 import asyncio
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import logging
 import os
+import threading
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -64,6 +66,34 @@ SCORE_POOL = ["1-0", "2-0", "2-1", "1-1", "3-1", "0-1", "1-2", "2-2"]
 USER_CACHE: dict[int, dict] = {}
 USER_HISTORY: dict[int, list[dict]] = {}
 AI_CHAT_ACTIVE: set[int] = set()
+
+
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_port_server() -> None:
+    port_raw = os.environ.get("PORT", "10000").strip()
+    try:
+        port = int(port_raw)
+    except ValueError:
+        port = 10000
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    logger.info("Port sunucusu arka planda baslatildi | port=%s", port)
 
 
 def load_font(size: int, bold: bool = False):
@@ -711,6 +741,7 @@ async def text_chat_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 def main() -> None:
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN ortam değişkeni bulunamadı.")
+    start_port_server()
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     app = ApplicationBuilder().token(BOT_TOKEN).build()
