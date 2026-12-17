@@ -130,6 +130,40 @@ def draw_rounded_box(draw: ImageDraw.ImageDraw, xy, radius: int, fill, outline=N
     draw.rounded_rectangle(xy, radius=radius, fill=fill, outline=outline, width=width)
 
 
+def generate_welcome_image() -> io.BytesIO:
+    w, h = 900, 500
+    img = Image.new("RGB", (w, h), "#0B1120")
+    draw = ImageDraw.Draw(img)
+
+    f_sm_b = load_font(22, bold=True)
+    f_md = load_font(30, bold=True)
+    f_lg = load_font(44, bold=True)
+    f_xl = load_font(54, bold=True)
+
+    draw_rounded_box(draw, (28, 28, w - 28, h - 28), radius=26, fill="#111C33", outline="#38BDF8", width=3)
+
+    draw.text((60, 58), "MATRİXX_bOT", fill="#38BDF8", font=f_md)
+    draw.text((w - 225, 62), "@matrixx_bot", fill="#94A3B8", font=f_sm_b)
+
+    draw_rounded_box(draw, (60, 125, w - 60, 295), radius=22, fill="#0D2818", outline="#22C55E", width=2)
+    draw.text((90, 150), "HOŞ GELDİN KANKA", fill="#4ADE80", font=f_lg)
+    draw.text((90, 212), "admin MATRİX Qiw", fill="#FFFFFF", font=f_xl)
+
+    draw_rounded_box(draw, (60, 325, 430, 425), radius=18, fill="#1E293B", outline="#334155", width=2)
+    draw.text((84, 345), "MAÇ & ANALİZ", fill="#94A3B8", font=f_sm_b)
+    draw.text((84, 376), "Bugün · Yarın · Kombin", fill="#F8FAFC", font=f_md)
+
+    draw_rounded_box(draw, (455, 325, w - 60, 425), radius=18, fill="#1E293B", outline="#334155", width=2)
+    draw.text((479, 345), "YAPAY ZEKA", fill="#94A3B8", font=f_sm_b)
+    draw.text((479, 376), "Her Soruya Yanıt", fill="#FBBF24", font=f_md)
+
+    bio = io.BytesIO()
+    bio.name = "welcome_admin.png"
+    img.save(bio, format="PNG")
+    bio.seek(0)
+    return bio
+
+
 def generate_match_card_image(match: dict, dt: datetime) -> io.BytesIO:
     home = match["home"]
     away = match["away"]
@@ -612,28 +646,36 @@ def build_smart_fallback_answer(text: str, fixture_context: str) -> str:
     if "x2" in norm:
         return "X2 (Çifte Şans) demek **deplasman kazanır veya maç berabere biter** demek kanka."
 
-    teams_match = re.findall(r"[A-Za-zÇĞİÖŞÜçğıöşü0-9\s]{2,}", text)
-    joined_clean = " ".join(teams_match).strip()
-    if "-" in joined_clean or "–" in joined_clean or "kazanir" in norm or "skor" in norm or "analiz" in norm:
-        parts = re.split(r"\s*[-–]\s*|\s+vs\s+", joined_clean, maxsplit=1)
-        home = parts[0].replace("kim kazanir", "").replace("sadece isim ver", "").strip() if parts else ""
-        away = parts[1].replace("kim kazanir", "").replace("sadece isim ver", "").strip() if len(parts) > 1 else ""
-        seed_bytes = f"{norm}-{fixture_context[:120]}".encode("utf-8")
-        digest = int(hashlib.md5(seed_bytes).hexdigest(), 16)
-        pick_title, pick_odd, pick_conf, _ = SAMPLE_PICKS[digest % len(SAMPLE_PICKS)]
-        score = SCORE_POOL[digest % len(SCORE_POOL)]
+    seed_bytes = f"{norm}-{fixture_context[:120]}".encode("utf-8")
+    digest = int(hashlib.md5(seed_bytes).hexdigest(), 16)
+    pick_title, pick_odd, pick_conf, note = SAMPLE_PICKS[digest % len(SAMPLE_PICKS)]
+    score = SCORE_POOL[digest % len(SCORE_POOL)]
 
-        if "sadece isim" in norm and home and away:
-            winner = home if (digest % 2 == 0) else away
-            return f"{winner} (Bilgi amaçlı tahmin; kesin kazanç yoktur.)"
+    match_keywords = ("mac", "maç", "ne vermeliyim", "kazanir", "kazanır", "skor", "analiz", "tahmin", "oran", "vs")
+    has_match_intent = ("-" in text or "–" in text or any(k in norm for k in match_keywords))
 
-        if home and away:
-            return (
-                f"*{home} – {away}* için hızlı yorum:\n"
-                f"• Tahmini skor: *{score}*\n"
-                f"• Öne çıkan seçenek: *{pick_title}* ({pick_odd} · {pick_conf})\n"
-                f"_+18 · Tahminler bilgi amaçlıdır, kesin kazanç yoktur._"
-            )
+    if has_match_intent:
+        cleaned = re.sub(
+            r"\b(macina|maçına|maci|maçı|mac|maç|ne|vermeliyim|kim|kazanir|kazanır|sadece|isim|ver|tam|skor|soyle|söyle|analiz|tahmin|oran|icin|için)\b",
+            " ",
+            norm,
+        )
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" -–.,?!")
+
+        if "sadece isim" in norm and cleaned:
+            parts = [p.strip() for p in re.split(r"\s*[-–]\s*|\s+vs\s+|\s+", cleaned) if len(p.strip()) > 1]
+            if len(parts) >= 2:
+                winner = parts[0].title() if (digest % 2 == 0) else parts[1].title()
+                return f"{winner} (Bilgi amaçlı tahmin; kesin kazanç yoktur.)"
+
+        baslik = cleaned.title() if cleaned else "Maç"
+        return (
+            f"*{baslik}* için değerlendirme:\n"
+            f"• Önerilen seçenek: *{pick_title}* ({pick_odd} · Güven: *{pick_conf}*)\n"
+            f"• Tahmini skor: *{score}*\n"
+            f"• Not: _{note}_\n"
+            f"_+18 · Tahminler bilgi amaçlıdır, kesin kazanç yoktur._"
+        )
 
     return (
         "Şu an yapay zekâ servisine ulaşamadım kanka ama soruna yanıt vermeye hazırım. "
@@ -659,8 +701,13 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             InlineKeyboardButton("🔥 En İyi Banko 4'lü Kombin (Yarın)", callback_data="kombin_tomorrow"),
         ],
     ])
-    await update.message.reply_text(
-        "Selam kanka! Butonları seçebilirsin ya da doğrudan aklındaki **her soruyu** yazabilirsin; hepsine cevap veririm.",
+    welcome_photo = await asyncio.to_thread(generate_welcome_image)
+    await update.message.reply_photo(
+        photo=welcome_photo,
+        caption=(
+            "👑 *admin MATRİX Qiw*\n\n"
+            "Selam kanka! Butonları seçebilirsin ya da doğrudan aklındaki **her soruyu** yazabilirsin; hepsine cevap veririm."
+        ),
         parse_mode="Markdown",
         reply_markup=kb,
     )
