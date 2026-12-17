@@ -33,14 +33,12 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 API_URL = "https://v3.football.api-sports.io/fixtures"
 
 GEMINI_MODELS = [
-   GEMINI_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
     "gemini-flash-latest",
     "gemini-pro-latest",
     "gemini-2.5-flash",
     "gemini-2.0-flash",
-]
 ]
 
 TR_TZ = timezone(timedelta(hours=3))
@@ -54,15 +52,32 @@ TR_DAYS = {
     6: "Pazar",
 }
 TR_MONTHS = {
-    1: "Ocak", 2: "Şubat", 3: "Mart", 4: "Nisan",
-    5: "Mayıs", 6: "Haziran", 7: "Temmuz", 8: "Ağustos",
-    9: "Eylül", 10: "Ekim", 11: "Kasım", 12: "Aralık",
+    1: "Ocak",
+    2: "Şubat",
+    3: "Mart",
+    4: "Nisan",
+    5: "Mayıs",
+    6: "Haziran",
+    7: "Temmuz",
+    8: "Ağustos",
+    9: "Eylül",
+    10: "Ekim",
+    11: "Kasım",
+    12: "Aralık",
 }
 
 FEATURED_ORDER = [
-    "Süper Lig", "1. Lig", "Premier League", "La Liga",
-    "Serie A", "Bundesliga", "Ligue 1", "Championship",
-    "Eredivisie", "Pro League", "Saudi Pro League",
+    "Süper Lig",
+    "1. Lig",
+    "Premier League",
+    "La Liga",
+    "Serie A",
+    "Bundesliga",
+    "Ligue 1",
+    "Championship",
+    "Eredivisie",
+    "Pro League",
+    "Saudi Pro League",
 ]
 
 SAMPLE_PICKS = [
@@ -319,10 +334,20 @@ def generate_match_card_image(match: dict, dt: datetime) -> io.BytesIO:
 
 def normalize_tr(text: str) -> str:
     replacements = str.maketrans({
-        "ç": "c", "ğ": "g", "ı": "i", "i": "i",
-        "ö": "o", "ş": "s", "ü": "u",
-        "Ç": "c", "Ğ": "g", "İ": "i", "I": "i",
-        "Ö": "o", "Ş": "s", "Ü": "u",
+        "ç": "c",
+        "ğ": "g",
+        "ı": "i",
+        "i": "i",
+        "ö": "o",
+        "ş": "s",
+        "ü": "u",
+        "Ç": "c",
+        "Ğ": "g",
+        "İ": "i",
+        "I": "i",
+        "Ö": "o",
+        "Ş": "s",
+        "Ü": "u",
     })
     return text.translate(replacements).lower().strip()
 
@@ -865,3 +890,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    
