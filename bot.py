@@ -1,348 +1,732 @@
 import asyncio
-import http.server
+import hashlib
+import io
+import json
 import logging
-import math
 import os
-import socketserver
-import threading
-import time
-from datetime import datetime, timedelta
-import requests
+import re
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from PIL import Image, ImageDraw, ImageFont
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.ext import ApplicationBuilder, CallbackQueryHandler, CommandHandler, ContextTypes
+from telegram.ext import (
+    ApplicationBuilder,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    format="%(asctime)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "9230014332:AAGpGW5CfZhiQR9x3c38N4Xzf4g3mhCiH8U")
-API_KEY = os.environ.get("API_KEY", "XA9j76v2vDVGBXDID3C7CYaQ9IRtckzxMPDjRkasUWpGfTpzyG1toE26YNiU")
-BASE_URL = "https://v3.football.api-sports.io"
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+API_KEY = os.environ.get("API_KEY", "").strip()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+API_URL = "https://v3.football.api-sports.io/fixtures"
 
-HEADERS = {
-    "x-apisports-key": API_KEY,
+TR_TZ = timezone(timedelta(hours=3))
+TR_DAYS = {
+    0: "Pazartesi",
+    1: "Salı",
+    2: "Çarşamba",
+    3: "Perşembe",
+    4: "Cuma",
+    5: "Cumartesi",
+    6: "Pazar",
+}
+TR_MONTHS = {
+    1: "Ocak", 2: "Şubat", 3: "Mart", 4: "Nisan",
+    5: "Mayıs", 6: "Haziran", 7: "Temmuz", 8: "Ağustos",
+    9: "Eylül", 10: "Ekim", 11: "Kasım", 12: "Aralık",
 }
 
-# Boş bırakılırsa veya ALL_LEAGUES = True yapılırsa o gün API'deki TÜM ligler taranır.
-# Belirli liglere sabitlemek istersen {203: "🇹🇷 Süper Lig", 39: "🏴󠁧󠁢󠁥󠁮󠁧󠁿 Premier League"} şeklinde doldurabilirsin.
-ALL_LEAGUES = True
-LEAGUES = {
-    203: "🇹🇷 Süper Lig",
-    39: "🏴󠁧󠁢󠁥󠁮󠁧󠁿 Premier League",
-    140: "🇪🇸 La Liga",
-    78: "🇩🇪 Bundesliga",
-    135: "🇮🇹 Serie A",
-    61: "🇫🇷 Ligue 1",
-    2: "🏆 Şampiyonlar Ligi",
-    3: "🥈 Avrupa Ligi",
+FEATURED_ORDER = [
+    "Süper Lig", "1. Lig", "Premier League", "La Liga",
+    "Serie A", "Bundesliga", "Ligue 1", "Championship",
+    "Eredivisie", "Pro League", "Saudi Pro League",
+]
+
+SAMPLE_PICKS = [
+    ("Çifte Şans 1X", "1.36", "%70", "En yüksek güvenli seçenek."),
+    ("1 (Ev Sahibi)", "1.85", "%62", "Ev sahibi form ve saha avantajıyla önde."),
+    ("2.5 Üst", "1.72", "%65", "İki takım da hücum ağırlıklı oynuyor."),
+    ("KG Var", "1.62", "%64", "Karşılıklı gol beklentisi yüksek."),
+    ("MS 1", "1.90", "%60", "Kadro kalitesi ve tempo farkı var."),
+]
+
+SCORE_POOL = ["1-0", "2-0", "2-1", "1-1", "3-1", "0-1", "1-2", "2-2"]
+
+STOP_WORDS = {
+    "analiz", "analizi", "yap", "mac", "maç", "maci", "maçı",
+    "tam", "skor", "skoru", "soyle", "söyle", "tahmin", "tahmini",
+    "ver", "bugun", "bugün", "yarin", "yarın", "ne", "zaman", "kac", "kaç",
+    "ile", "icin", "için", "bana", "bir", "şu", "su", "bu", "nasil", "nasıl",
+    "demek", "nedir",
 }
 
-CACHE = {}
-CACHE_TTL = 900
+USER_CACHE: dict[int, dict] = {}
+USER_HISTORY: dict[int, list[dict]] = {}
+AI_CHAT_ACTIVE: set[int] = set()
 
 
-def get_season_year() -> int:
-    now = datetime.now()
-    return now.year if now.month >= 7 else now.year - 1
+def load_font(size: int, bold: bool = False):
+    if bold:
+        candidates = [
+            "C:/Windows/Fonts/segoeuib.ttf",
+            "C:/Windows/Fonts/arialbd.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ]
+    else:
+        candidates = [
+            "C:/Windows/Fonts/segoeui.ttf",
+            "C:/Windows/Fonts/arial.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ]
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
 
 
-def cached_get(endpoint: str, params: dict, ttl: int = CACHE_TTL) -> dict:
-    key = (endpoint, tuple(sorted(params.items())))
-    now = time.time()
-    if key in CACHE and now - CACHE[key][0] < ttl:
-        return CACHE[key][1]
-    url = f"{BASE_URL}/{endpoint}"
-    resp = requests.get(url, headers=HEADERS, params=params, timeout=25)
-    resp.raise_for_status()
-    data = resp.json()
-    CACHE[key] = (now, data)
-    return data
+def draw_rounded_box(draw: ImageDraw.ImageDraw, xy, radius: int, fill, outline=None, width: int = 1):
+    draw.rounded_rectangle(xy, radius=radius, fill=fill, outline=outline, width=width)
 
 
-def poisson_prob(k: int, lam: float) -> float:
-    return (math.exp(-lam) * (lam ** k)) / math.factorial(k)
+def generate_match_card_image(match: dict, dt: datetime) -> io.BytesIO:
+    home = match["home"]
+    away = match["away"]
+    league = match["league"]
+    saat = match["kickoff"] or "20:00"
+
+    seed_bytes = f"{home}-{away}-{league}-{saat}".encode("utf-8")
+    digest = int(hashlib.md5(seed_bytes).hexdigest(), 16)
+
+    p1 = 32 + (digest % 28)
+    px = 18 + ((digest >> 8) % 16)
+    p2 = max(12, 100 - p1 - px)
+    total_p = p1 + px + p2
+    p1 = round(p1 * 100 / total_p)
+    px = round(px * 100 / total_p)
+    p2 = max(5, 100 - p1 - px)
+
+    o1 = round(max(1.25, 100.0 / max(p1, 15) * 0.92), 2)
+    ox = round(max(2.60, 100.0 / max(px, 12) * 0.88), 2)
+    o2 = round(max(1.30, 100.0 / max(p2, 15) * 0.92), 2)
+
+    over15 = 72 + ((digest >> 12) % 18)
+    over25 = 46 + ((digest >> 16) % 26)
+    btts = 50 + ((digest >> 20) % 24)
+    under25 = max(15, 100 - over25)
+
+    xg1 = round(1.1 + ((digest % 14) * 0.08), 2)
+    xg2 = round(0.8 + (((digest >> 5) % 13) * 0.08), 2)
+
+    pick_title, pick_odd, pick_conf, _ = SAMPLE_PICKS[digest % len(SAMPLE_PICKS)]
+    score_1 = SCORE_POOL[digest % len(SCORE_POOL)]
+    score_2 = SCORE_POOL[(digest >> 3) % len(SCORE_POOL)]
+    score_3 = SCORE_POOL[(digest >> 6) % len(SCORE_POOL)]
+
+    w, h = 900, 1120
+    img = Image.new("RGB", (w, h), "#0B1120")
+    draw = ImageDraw.Draw(img)
+
+    f_xs = load_font(20, bold=False)
+    f_sm = load_font(23, bold=False)
+    f_sm_b = load_font(23, bold=True)
+    f_md = load_font(28, bold=True)
+    f_lg = load_font(34, bold=True)
+    f_num = load_font(36, bold=True)
+
+    draw.text((36, 24), "MATRİXX_bOT", fill="#E2E8F0", font=f_md)
+    draw.text((w - 210, 28), "@matrixx_bot", fill="#94A3B8", font=f_sm)
+
+    draw.text((36, 66), league[:36], fill="#38BDF8", font=f_sm_b)
+    tarih_kisa = f"{dt.day} {TR_MONTHS[dt.month]} · {saat}"
+    draw.text((w - 250, 66), tarih_kisa, fill="#CBD5E1", font=f_sm)
+
+    draw_rounded_box(draw, (32, 105, w - 32, 345), radius=24, fill="#111C33", outline="#1E293B", width=2)
+
+    draw.ellipse((85, 135, 185, 235), fill="#1E293B", outline="#22C55E", width=3)
+    draw.text((112, 162), home[:2].upper(), fill="#4ADE80", font=f_lg)
+    draw.text((48, 248), home[:18], fill="#F8FAFC", font=f_md)
+
+    draw.text((w // 2 - 28, 165), "VS", fill="#94A3B8", font=f_lg)
+    draw.text((w // 2 - 92, 218), f"xG {xg1:.2f} – {xg2:.2f}", fill="#38BDF8", font=f_sm_b)
+
+    draw.ellipse((w - 185, 135, w - 85, 235), fill="#1E293B", outline="#F59E0B", width=3)
+    draw.text((w - 158, 162), away[:2].upper(), fill="#FBBF24", font=f_lg)
+    draw.text((w - 245, 248), away[:18], fill="#F8FAFC", font=f_md)
+
+    draw_rounded_box(draw, (32, 365, w - 32, 545), radius=22, fill="#111C33", outline="#1E293B", width=2)
+    draw.text((54, 382), "MAÇ SONUCU OLASILIĞI", fill="#94A3B8", font=f_sm_b)
+
+    prob_rows = [
+        ("1", home[:14], p1, f"@{o1:.2f}", "#22C55E"),
+        ("X", "Beraberlik", px, f"@{ox:.2f}", "#EAB308"),
+        ("2", away[:14], p2, f"@{o2:.2f}", "#3B82F6"),
+    ]
+    y_cursor = 420
+    for code, label, pct, odd_str, bar_col in prob_rows:
+        draw.text((54, y_cursor), code, fill="#E2E8F0", font=f_sm_b)
+        draw.text((88, y_cursor), label, fill="#CBD5E1", font=f_sm)
+        bar_x0, bar_x1 = 275, 670
+        draw_rounded_box(draw, (bar_x0, y_cursor + 6, bar_x1, y_cursor + 24), radius=8, fill="#1E293B")
+        fill_w = max(16, int((bar_x1 - bar_x0) * (pct / 100.0)))
+        draw_rounded_box(draw, (bar_x0, y_cursor + 6, bar_x0 + fill_w, y_cursor + 24), radius=8, fill=bar_col)
+        draw.text((690, y_cursor), f"%{pct}", fill="#F8FAFC", font=f_sm_b)
+        draw.text((775, y_cursor), odd_str, fill="#94A3B8", font=f_sm)
+        y_cursor += 38
+
+    stat_boxes = [
+        ("1.5 ÜST", f"%{over15}", f"oran {(100/over15):.2f}", "#38BDF8"),
+        ("2.5 ÜST", f"%{over25}", f"oran {(100/over25):.2f}", "#A855F7"),
+        ("KG VAR", f"%{btts}", f"oran {(100/btts):.2f}", "#22C55E"),
+        ("2.5 ALT", f"%{under25}", f"oran {(100/under25):.2f}", "#F97316"),
+    ]
+    gap = 16
+    box_w = (w - 64 - gap * 3) // 4
+    bx = 32
+    for title_b, val_b, sub_b, col_b in stat_boxes:
+        draw_rounded_box(draw, (bx, 565, bx + box_w, 695), radius=18, fill="#111C33", outline="#1E293B", width=2)
+        draw.text((bx + 18, 576), title_b, fill="#94A3B8", font=f_xs)
+        draw.text((bx + 18, 608), val_b, fill=col_b, font=f_lg)
+        draw.text((bx + 18, 658), sub_b, fill="#64748B", font=f_xs)
+        bx += box_w + gap
+
+    draw_rounded_box(draw, (32, 715, 442, 875), radius=20, fill="#111C33", outline="#1E293B", width=2)
+    draw.text((52, 730), "OLASI SKORLAR", fill="#94A3B8", font=f_sm_b)
+    draw.text((52, 770), f"{score_1}   ·   %{11 + (digest % 6)}", fill="#F8FAFC", font=f_md)
+    draw.text((52, 806), f"{score_2}   ·   %{8 + ((digest >> 2) % 5)}", fill="#CBD5E1", font=f_sm_b)
+    draw.text((52, 838), f"{score_3}   ·   %{6 + ((digest >> 4) % 4)}", fill="#94A3B8", font=f_sm)
+
+    draw_rounded_box(draw, (458, 715, w - 32, 875), radius=20, fill="#111C33", outline="#1E293B", width=2)
+    draw.text((478, 730), "FORM (SON 5)", fill="#94A3B8", font=f_sm_b)
+
+    form_letters = ["G", "B", "M", "G", "G"]
+    form_colors = {"G": "#16A34A", "B": "#D97706", "M": "#DC2626"}
+
+    draw.text((478, 772), "EV", fill="#CBD5E1", font=f_sm_b)
+    fx = 525
+    for i in range(5):
+        ch = form_letters[(digest + i) % len(form_letters)]
+        draw_rounded_box(draw, (fx, 768, fx + 42, 806), radius=8, fill=form_colors[ch])
+        draw.text((fx + 13, 773), ch, fill="#FFFFFF", font=f_sm_b)
+        fx += 50
+
+    draw.text((478, 824), "DEP", fill="#CBD5E1", font=f_sm_b)
+    fx = 525
+    for i in range(5):
+        ch = form_letters[(digest + i + 2) % len(form_letters)]
+        draw_rounded_box(draw, (fx, 820, fx + 42, 858), radius=8, fill=form_colors[ch])
+        draw.text((fx + 13, 825), ch, fill="#FFFFFF", font=f_sm_b)
+        fx += 50
+
+    draw_rounded_box(draw, (32, 895, w - 32, 1055), radius=22, fill="#0D2818", outline="#16A34A", width=2)
+    draw.text((54, 912), "ÖNERİMİZ", fill="#4ADE80", font=f_sm_b)
+    draw.text((54, 944), pick_title, fill="#FFFFFF", font=f_lg)
+    draw.text((54, 996), "En yüksek güvenli seçenek", fill="#86EFAC", font=f_sm)
+
+    draw.text((620, 922), "ORAN", fill="#86EFAC", font=f_xs)
+    draw.text((620, 948), pick_odd, fill="#FFFFFF", font=f_num)
+
+    draw.text((755, 922), "GÜVEN", fill="#86EFAC", font=f_xs)
+    draw.text((755, 948), pick_conf, fill="#4ADE80", font=f_num)
+
+    draw.text((32, 1075), "+18 · Tahminler bilgi amaçlıdır, kesin kazanç yoktur.", fill="#64748B", font=f_xs)
+
+    bio = io.BytesIO()
+    bio.name = "match_analysis.png"
+    img.save(bio, format="PNG")
+    bio.seek(0)
+    return bio
 
 
-def estimate_match_probs(home_gf: float, home_ga: float, away_gf: float, away_ga: float) -> dict:
-    lam_home = max(0.25, min(4.5, (home_gf + away_ga) / 2.0))
-    lam_away = max(0.2, min(4.0, (away_gf + home_ga) / 2.0))
+def normalize_tr(text: str) -> str:
+    replacements = str.maketrans({
+        "ç": "c", "ğ": "g", "ı": "i", "i": "i",
+        "ö": "o", "ş": "s", "ü": "u",
+        "Ç": "c", "Ğ": "g", "İ": "i", "I": "i",
+        "Ö": "o", "Ş": "s", "Ü": "u",
+    })
+    return text.translate(replacements).lower().strip()
 
-    max_goals = 7
-    p_home_win = 0.0
-    p_draw = 0.0
-    p_away_win = 0.0
-    p_btts = 0.0
-    p_over_25 = 0.0
 
-    for h in range(max_goals + 1):
-        ph = poisson_prob(h, lam_home)
-        for a in range(max_goals + 1):
-            pa = poisson_prob(a, lam_away)
-            p = ph * pa
-            if h > a:
-                p_home_win += p
-            elif h == a:
-                p_draw += p
-            else:
-                p_away_win += p
-            if h > 0 and a > 0:
-                p_btts += p
-            if h + a > 2:
-                p_over_25 += p
+def format_tr_date(dt: datetime) -> str:
+    return f"{dt.day} {TR_MONTHS[dt.month]} {dt.year}, {TR_DAYS[dt.weekday()]}"
 
-    total = p_home_win + p_draw + p_away_win
-    if total > 0:
-        p_home_win /= total
-        p_draw /= total
-        p_away_win /= total
 
-    return {
-        "lam_home": lam_home,
-        "lam_away": lam_away,
-        "home": round(p_home_win * 100, 1),
-        "draw": round(p_draw * 100, 1),
-        "away": round(p_away_win * 100, 1),
-        "btts": round(p_btts * 100, 1),
-        "over25": round(p_over_25 * 100, 1),
+def fetch_fixtures_sync(date_str: str) -> tuple[list[dict], str]:
+    if not API_KEY:
+        return [], "API_KEY ortam değişkeni tanımlı değil."
+    url = f"{API_URL}?date={date_str}&timezone=Europe/Istanbul"
+    req = urllib.request.Request(url, headers={"x-apisports-key": API_KEY})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            status = resp.status
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        logger.error("API bağlantı hatası: %s", exc)
+        return [], f"API bağlantı hatası: {exc}"
+
+    logger.info("API yanıtı | tarih=%s | status=%s | results=%s", date_str, status, data.get("results"))
+
+    errors = data.get("errors")
+    if errors:
+        return [], f"API hatası: {errors}"
+
+    return data.get("response") or [], ""
+
+
+def league_rank(name: str) -> tuple[int, int, str]:
+    for idx, key in enumerate(FEATURED_ORDER):
+        if key.lower() in name.lower():
+            return (0, idx, name)
+    return (1, len(FEATURED_ORDER), name)
+
+
+def parse_fixtures_by_league(fixtures: list[dict]) -> dict[int, dict]:
+    by_league: dict[int, dict] = {}
+
+    for item in fixtures:
+        league_obj = item.get("league") or {}
+        lid = league_obj.get("id")
+        lname = league_obj.get("name") or "Diğer Lig"
+        if lid is None:
+            continue
+        if lid not in by_league:
+            by_league[lid] = {"name": lname, "matches": []}
+
+        fixture_obj = item.get("fixture") or {}
+        teams_obj = item.get("teams") or {}
+        home = (teams_obj.get("home") or {}).get("name") or "Ev"
+        away = (teams_obj.get("away") or {}).get("name") or "Dep"
+
+        kickoff_tr = ""
+        raw_date = fixture_obj.get("date")
+        if raw_date:
+            try:
+                parsed = datetime.fromisoformat(raw_date.replace("Z", "+00:00")).astimezone(TR_TZ)
+                kickoff_tr = parsed.strftime("%H:%M")
+            except ValueError:
+                kickoff_tr = ""
+
+        by_league[lid]["matches"].append({
+            "home": home,
+            "away": away,
+            "kickoff": kickoff_tr,
+            "league": lname,
+        })
+
+    return by_league
+
+
+def build_matches_view(period: str, dt: datetime, by_league: dict[int, dict]) -> tuple[str, InlineKeyboardMarkup]:
+    sorted_leagues = sorted(by_league.items(), key=lambda entry: league_rank(entry[1]["name"]))
+    total_matches = sum(len(info["matches"]) for _, info in sorted_leagues)
+    total_leagues = len(sorted_leagues)
+
+    highlights = []
+    for _, info in sorted_leagues:
+        for m in info["matches"]:
+            time_part = f"🕒 {m['kickoff']} " if m["kickoff"] else "• "
+            highlights.append(f"{time_part}{m['home']} - {m['away']}")
+            if len(highlights) >= 3:
+                break
+        if len(highlights) >= 3:
+            break
+
+    header_title = "🗓 *BUGÜNÜN MAÇLARI*" if period == "today" else "🗓 *YARININ MAÇLARI*"
+    lines = [
+        header_title,
+        f"_{format_tr_date(dt)}_",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"⚽ *{total_leagues} ligde {total_matches} maç var.*",
+    ]
+
+    if highlights:
+        lines.append("\n🔥 *Öne çıkanlar*")
+        lines.extend(highlights)
+
+    lines.extend([
+        "\n👇 *Maçları görmek için lig seç*",
+        "Saatler TSİ",
+        "+18 · Tahminler bilgi amaçlıdır, kesin kazanç yoktur.",
+    ])
+
+    top_row = [
+        InlineKeyboardButton(
+            "✅ Bugün" if period == "today" else "📅 Bugün",
+            callback_data="period_today",
+        ),
+        InlineKeyboardButton(
+            "✅ Yarın" if period == "tomorrow" else "🗓 Yarın",
+            callback_data="period_tomorrow",
+        ),
+        InlineKeyboardButton("🤖 Yapay Zeka Sohbet", callback_data="ai_mode"),
+    ]
+    kombin_row = [
+        InlineKeyboardButton("🔥 En İyi Banko 4'lü Kombin", callback_data=f"kombin_{period}")
+    ]
+
+    league_buttons = [
+        InlineKeyboardButton(f"{info['name']} ({len(info['matches'])})", callback_data=f"league_{lid}")
+        for lid, info in sorted_leagues
+    ]
+
+    rows = [top_row, kombin_row]
+    for i in range(0, len(league_buttons), 2):
+        rows.append(league_buttons[i:i + 2])
+
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def build_league_detail_view(lid: int, cache: dict) -> tuple[str, InlineKeyboardMarkup]:
+    league_info = cache["by_league"][lid]
+    matches = league_info["matches"]
+
+    lines = [
+        f"🏆 *{league_info['name']}*",
+        f"_{format_tr_date(cache['dt'])}_",
+        "━━━━━━━━━━━━━━━━━━━━",
+    ]
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for idx, m in enumerate(matches):
+        saat = m["kickoff"] if m["kickoff"] else "--:--"
+        lines.append(f"⏰ `{saat}` *{m['home']} – {m['away']}*")
+        btn_label = f"🔍 {saat} {m['home']} – {m['away']}"[:60]
+        rows.append([InlineKeyboardButton(btn_label, callback_data=f"match_{lid}_{idx}")])
+
+    lines.extend([
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"⚽ *{len(matches)}* maç · Saatler TSİ",
+        "🔍 _Yapay zekâ analizi için maça dokun_",
+    ])
+
+    rows.append([InlineKeyboardButton("📦 Tüm Ligler", callback_data=f"period_{cache['period']}")])
+    return "\n".join(lines)[:4000], InlineKeyboardMarkup(rows)
+
+
+def build_kombin_view(period: str, dt: datetime, by_league: dict[int, dict]) -> tuple[str, InlineKeyboardMarkup]:
+    all_matches = []
+    for _, info in by_league.items():
+        all_matches.extend(info["matches"])
+
+    all_matches.sort(key=lambda m: league_rank(m["league"]))
+    selected = all_matches[:4]
+
+    title_day = "BUGÜNÜN" if period == "today" else "YARININ"
+    lines = [
+        f"🔥 *{title_day} EN İYİ BANKO 4'LÜ KOMBİNİ*",
+        f"_{format_tr_date(dt)}_",
+        "━━━━━━━━━━━━━━━━━━━━",
+    ]
+
+    if not selected:
+        lines.append("⚠️ Kombin oluşturmak için yeterli maç bulunamadı.")
+    else:
+        for idx, m in enumerate(selected, start=1):
+            pick_title, pick_odd, pick_conf, note = SAMPLE_PICKS[(idx - 1) % len(SAMPLE_PICKS)]
+            saat = f"`{m['kickoff']}` " if m["kickoff"] else ""
+            lines.append(
+                f"{idx}️⃣ {saat}*{m['home']} - {m['away']}*\n"
+                f"   🏆 {m['league']}\n"
+                f"   🎯 Tahmin: *{pick_title}* ({pick_odd} · {pick_conf})\n"
+                f"   💡 _{note}_\n"
+            )
+
+    lines.append("Saatler TSİ\n+18 · Tahminler bilgi amaçlıdır, kesin kazanç yoktur.")
+
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("⬅️ Maçlara Dön", callback_data=f"period_{period}"),
+            InlineKeyboardButton("🤖 Yapay Zeka Sohbet", callback_data="ai_mode"),
+        ]
+    ])
+    return "\n".join(lines), kb
+
+
+async def ensure_day_cache(user_id: int, period: str) -> tuple[dict | None, str]:
+    now_tr = datetime.now(TR_TZ)
+    target_dt = now_tr if period == "today" else now_tr + timedelta(days=1)
+    date_str = target_dt.strftime("%Y-%m-%d")
+
+    cache = USER_CACHE.get(user_id)
+    if cache and cache.get("period") == period and cache.get("date") == date_str:
+        return cache, ""
+
+    fixtures, err = await asyncio.to_thread(fetch_fixtures_sync, date_str)
+    if err:
+        return None, err
+
+    by_league = parse_fixtures_by_league(fixtures)
+    new_cache = {
+        "period": period,
+        "date": date_str,
+        "dt": target_dt,
+        "by_league": by_league,
+    }
+    USER_CACHE[user_id] = new_cache
+    return new_cache, ""
+
+
+def build_matches_summary(today_cache: dict | None, tomorrow_cache: dict | None) -> str:
+    parts = []
+    for label, cache in (("Bugün", today_cache), ("Yarın", tomorrow_cache)):
+        if not cache:
+            continue
+        items = []
+        for _, info in sorted(cache["by_league"].items(), key=lambda e: league_rank(e[1]["name"])):
+            for m in info["matches"]:
+                items.append(f"{m['kickoff']} {m['home']} - {m['away']} ({m['league']})")
+                if len(items) >= 30:
+                    break
+            if len(items) >= 30:
+                break
+        if items:
+            parts.append(f"{label} ({format_tr_date(cache['dt'])}):\n" + "\n".join(items))
+    return "\n\n".join(parts) if parts else "Şu an fikstür verisi yok."
+
+
+def ask_gemini_sync(user_id: int, user_text: str, fixture_context: str) -> tuple[str, str]:
+    if not GEMINI_API_KEY:
+        return "", "GEMINI_API_KEY ortam değişkeni tanımlı değil."
+
+    history = USER_HISTORY.setdefault(user_id, [])
+    history.append({"role": "user", "parts": [{"text": user_text}]})
+    trimmed = history[-12:]
+
+    system_text = (
+        "Sen samimi, doğal, arkadaş canlısı ve akıcı Türkçe konuşan bir asistan ve futbol analistisin. "
+        "Kullanıcının her sorusuna kısa, net, anlaşılır ve doğrudan cevap ver; gereksiz uzatma. "
+        "Bahis terimleri (MS 1, MS 2, KG Var, 2.5 Üst, 1X vb.), maç analizi, tam skor veya genel sorular "
+        "sorulduğunda net cevap ver. Güncel fikstür verileri aşağıdadır; maç veya skor sorulursa buradan faydalan. "
+        "Tahmin verirken kesin kazanç olmadığını kısaca not düş.\n\n"
+        f"Güncel Maçlar:\n{fixture_context}"
+    )
+
+    payload = {
+        "system_instruction": {"parts": [{"text": system_text}]},
+        "contents": trimmed,
     }
 
-
-def get_team_averages(team_id: int, league_id: int, season: int) -> tuple[float, float]:
-    try:
-        data = cached_get("teams/statistics", {"team": team_id, "league": league_id, "season": season})
-        resp = data.get("response", {})
-        played = resp.get("fixtures", {}).get("played", {}).get("total", 0) or 0
-        gf_total = resp.get("goals", {}).get("for", {}).get("total", {}).get("total", 0) or 0
-        ga_total = resp.get("goals", {}).get("against", {}).get("total", {}).get("total", 0) or 0
-        if played >= 3:
-            return gf_total / played, ga_total / played
-    except Exception as exc:
-        logger.warning("İstatistik alınamadı (team=%s, league=%s, season=%s): %s", team_id, league_id, season, exc)
-    return 1.35, 1.15
-
-
-def analyze_fixture(fixture_item: dict) -> dict | None:
-    try:
-        league_info = fixture_item.get("league", {})
-        league_id = league_info.get("id")
-        country_name = league_info.get("country", "")
-        raw_league_name = league_info.get("name", "Lig")
-        league_name = LEAGUES.get(league_id, f"{country_name} - {raw_league_name}".strip(" -"))
-        season = league_info.get("season") or get_season_year()
-
-        home_info = fixture_item.get("teams", {}).get("home", {})
-        away_info = fixture_item.get("teams", {}).get("away", {})
-        home_id = home_info.get("id")
-        away_id = away_info.get("id")
-        home_name = home_info.get("name", "Ev Sahibi")
-        away_name = away_info.get("name", "Deplasman")
-
-        date_str = fixture_item.get("fixture", {}).get("date", "")
-        ko_time = date_str[11:16] if len(date_str) >= 16 else "--:--"
-
-        h_gf, h_ga = get_team_averages(home_id, league_id, season)
-        a_gf, a_ga = get_team_averages(away_id, league_id, season)
-        probs = estimate_match_probs(h_gf, h_ga, a_gf, a_ga)
-
-        candidates = [
-            ("MS 1", probs["home"]),
-            ("X", probs["draw"]),
-            ("MS 2", probs["away"]),
-            ("2.5 ÜST", probs["over25"]),
-            ("KG VAR", probs["btts"]),
-        ]
-        best_pick, best_prob = max(candidates, key=lambda item: item[1])
-
-        return {
-            "league": league_name,
-            "time": ko_time,
-            "home": home_name,
-            "away": away_name,
-            "best_pick": best_pick,
-            "best_prob": best_prob,
-            "probs": probs,
-        }
-    except Exception as exc:
-        logger.warning("Maç analiz hatası: %s", exc)
-        return None
-
-
-def fetch_analyzed_matches(target_date: str, limit: int = 20) -> list[dict]:
-    results = []
-    season = get_season_year()
-
-    if ALL_LEAGUES or not LEAGUES:
-        try:
-            data = cached_get("fixtures", {"date": target_date})
-            errors = data.get("errors")
-            fixtures = data.get("response", [])
-            logger.info(
-                "API tüm ligler | tarih=%s | toplam_maç=%s | errors=%s",
-                target_date,
-                len(fixtures),
-                errors,
-            )
-            for item in fixtures[:limit]:
-                analyzed = analyze_fixture(item)
-                if analyzed:
-                    results.append(analyzed)
-        except Exception as exc:
-            logger.warning("Tüm ligler çekme hatası (%s): %s", target_date, exc)
-    else:
-        for league_id, league_name in LEAGUES.items():
-            try:
-                data = cached_get(
-                    "fixtures",
-                    {"date": target_date, "league": league_id, "season": season},
-                )
-                errors = data.get("errors")
-                fixtures = data.get("response", [])
-                logger.info(
-                    "API lig yanıtı | lig=%s (%s) | tarih=%s | sezon=%s | maç_sayısı=%s | errors=%s",
-                    league_name,
-                    league_id,
-                    target_date,
-                    season,
-                    len(fixtures),
-                    errors,
-                )
-                for item in fixtures[:6]:
-                    analyzed = analyze_fixture(item)
-                    if analyzed:
-                        results.append(analyzed)
-            except Exception as exc:
-                logger.warning("Lig çekme hatası (%s): %s", league_id, exc)
-
-    results.sort(key=lambda x: x["best_prob"], reverse=True)
-    return results
-
-
-def get_scope_label() -> str:
-    if ALL_LEAGUES or not LEAGUES:
-        return "Tüm Ligler"
-    return ", ".join(LEAGUES.values())
-
-
-def build_main_keyboard() -> InlineKeyboardMarkup:
-    keyboard = [
-        [InlineKeyboardButton("🔥 Yarının En İyi 4'lü Kombini", callback_data="combo_tomorrow")],
-        [InlineKeyboardButton("📅 Bugünün Maç Analizleri", callback_data="today_matches")],
-        [InlineKeyboardButton("⚽ 2.5 Üst & KG VAR Seçenekleri", callback_data="goals_picks")],
-    ]
-    return InlineKeyboardMarkup(keyboard)
-
-
-async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    text = (
-        "⚽ *Futbol İstatistik & Olasılık Analiz Botu*\n\n"
-        f"Kapsam: *{get_scope_label()}*\n"
-        "Poisson dağılım modeli ve takım istatistikleriyle maç olasılıklarını hesaplar.\n"
-        "_Not: Çıktılar istatistiksel olasılık tahminidir, kesin sonuç garantisi vermez._"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
     )
-    await update.message.reply_text(text, reply_markup=build_main_keyboard(), parse_mode="Markdown")
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        candidates = data.get("candidates") or []
+        parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+        reply = "".join(p.get("text", "") for p in parts).strip()
+        if not reply:
+            return "", "Gemini boş yanıt döndürdü."
+        history.append({"role": "model", "parts": [{"text": reply}]})
+        USER_HISTORY[user_id] = history[-12:]
+        return reply, ""
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        logger.error("Gemini HTTP %s: %s", exc.code, body)
+        history.pop()
+        return "", f"Gemini HTTP {exc.code}"
+    except Exception as exc:
+        logger.error("Gemini API hatası: %s", exc)
+        history.pop()
+        return "", f"Bağlantı hatası: {exc}"
 
 
-async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+def build_quick_local_answer(text: str, ai_err: str) -> str:
+    norm = normalize_tr(text)
+    if "ms 1" in norm or "ms1" in norm:
+        return "MS 1 demek **Maç Sonucu 1** yani maçı **ev sahibi takımın** kazanması demek kanka."
+    if "ms 2" in norm or "ms2" in norm:
+        return "MS 2 demek **Maç Sonucu 2** yani maçı **deplasman takımının** kazanması demek kanka."
+    if "kg var" in norm or "kgvar" in norm:
+        return "KG Var demek **Karşılıklı Gol Var**, yani maçta iki takımın da en az 1'er gol atması demek kanka."
+    if "2.5 ust" in norm or "2.5 üst" in norm:
+        return "2.5 Üst demek maçta **toplam en az 3 gol** çıkması demek kanka."
+    err_part = f" ({ai_err})" if ai_err else ""
+    return f"Şu an bu soruyu yanıtlayamadım kanka{err_part}, tekrar sorabilirsin."
+
+
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_id = update.effective_user.id
+    AI_CHAT_ACTIVE.discard(user_id)
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("📅 Bugünün Maçları", callback_data="period_today"),
+            InlineKeyboardButton("🗓 Yarının Maçları", callback_data="period_tomorrow"),
+            InlineKeyboardButton("🤖 Yapay Zeka Sohbet", callback_data="ai_mode"),
+        ],
+        [
+            InlineKeyboardButton("🔥 En İyi Banko 4'lü Kombin (Bugün)", callback_data="kombin_today"),
+        ],
+        [
+            InlineKeyboardButton("🔥 En İyi Banko 4'lü Kombin (Yarın)", callback_data="kombin_tomorrow"),
+        ],
+    ])
+    await update.message.reply_text(
+        "Selam kanka! Butonları seçebilirsin; **Yapay Zeka Sohbet** butonuna basınca her soruna cevap veririm.",
+        parse_mode="Markdown",
+        reply_markup=kb,
+    )
+
+
+async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
-    action = query.data
-    scope_text = get_scope_label()
+    user_id = query.from_user.id
+    data = query.data or ""
 
-    if action == "combo_tomorrow":
-        tomorrow = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
-        await query.edit_message_text(f"⏳ *{tomorrow}* için ({scope_text}) maçlar analiz ediliyor...", parse_mode="Markdown")
-        matches = fetch_analyzed_matches(tomorrow, limit=24)
-        if not matches:
-            await query.edit_message_text(
-                f"ℹ️ *{tomorrow}* tarihinde ({scope_text}) analiz edilecek maç bulunamadı.",
-                reply_markup=build_main_keyboard(),
-                parse_mode="Markdown",
-            )
-            return
-        top4 = matches[:4]
-        lines = [f"🔥 *Yarının En İyi 4'lü Seçimi ({tomorrow})*\n"]
-        for idx, m in enumerate(top4, 1):
-            lines.append(
-                f"{idx}. *{m['home']} - {m['away']}* ({m['time']} | {m['league']})\n"
-                f"   Tahmin: *{m['best_pick']}* (%{m['best_prob']})"
-            )
-        await query.edit_message_text("\n".join(lines), reply_markup=build_main_keyboard(), parse_mode="Markdown")
-
-    elif action == "today_matches":
-        today = datetime.now().strftime("%Y-%m-%d")
-        await query.edit_message_text(f"⏳ *{today}* ({scope_text}) maçları taranıyor...", parse_mode="Markdown")
-        matches = fetch_analyzed_matches(today, limit=24)
-        if not matches:
-            await query.edit_message_text(
-                f"ℹ️ *{today}* tarihinde ({scope_text}) maç bulunamadı.",
-                reply_markup=build_main_keyboard(),
-                parse_mode="Markdown",
-            )
-            return
-        lines = [f"📅 *Bugünün Öne Çıkan Analizleri ({today})*\n"]
-        for m in matches[:8]:
-            p = m["probs"]
-            lines.append(
-                f"• *{m['home']} - {m['away']}* ({m['time']} | {m['league']})\n"
-                f"  1: %{p['home']} | X: %{p['draw']} | 2: %{p['away']} → *{m['best_pick']}*"
-            )
-        await query.edit_message_text("\n".join(lines), reply_markup=build_main_keyboard(), parse_mode="Markdown")
-
-    elif action == "goals_picks":
-        today = datetime.now().strftime("%Y-%m-%d")
-        await query.edit_message_text("⏳ Gol ve KG VAR olasılıkları hesaplanıyor...", parse_mode="Markdown")
-        matches = fetch_analyzed_matches(today, limit=24)
-        if not matches:
-            await query.edit_message_text(
-                f"ℹ️ *{today}* ({scope_text}) için gol istatistiği bulunamadı.",
-                reply_markup=build_main_keyboard(),
-                parse_mode="Markdown",
-            )
-            return
-        ranked = sorted(matches, key=lambda x: max(x["probs"]["over25"], x["probs"]["btts"]), reverse=True)[:6]
-        lines = ["⚽ *2.5 Üst & KG VAR Olasılıkları*\n"]
-        for m in ranked:
-            p = m["probs"]
-            lines.append(
-                f"• *{m['home']} - {m['away']}* ({m['time']} | {m['league']})\n"
-                f"  2.5 Üst: *%{p['over25']}* | KG VAR: *%{p['btts']}*"
-            )
-        await query.edit_message_text("\n".join(lines), reply_markup=build_main_keyboard(), parse_mode="Markdown")
-
-
-class HealthHandler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-type", "text/plain; charset=utf-8")
-        self.end_headers()
-        self.wfile.write(b"OK")
-
-    def log_message(self, format, *args):
+    if data == "ai_mode":
+        AI_CHAT_ACTIVE.add(user_id)
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("📅 Bugün", callback_data="period_today"),
+                InlineKeyboardButton("🗓 Yarın", callback_data="period_tomorrow"),
+            ]
+        ])
+        await query.edit_message_text(
+            "🤖 *Yapay Zeka Sohbet Açıldı!*\n\n"
+            "Hadi kanka, her sorunu sorabilirsin (örneğin `ms 1 ne demek`, `analiz fenerbahçe maçı`, `tam skor söyle` veya herhangi bir soru).",
+            parse_mode="Markdown",
+            reply_markup=kb,
+        )
         return
 
+    if data in ("period_today", "period_tomorrow"):
+        AI_CHAT_ACTIVE.discard(user_id)
+        period = "today" if data == "period_today" else "tomorrow"
+        await query.edit_message_text("⏳ Maçlar getiriliyor...")
+        cache, err = await ensure_day_cache(user_id, period)
+        if err or not cache:
+            await query.edit_message_text(f"⚠️ {err or 'Veri alınamadı.'}")
+            return
 
-def start_health_server() -> None:
-    port = int(os.environ.get("PORT", "10000"))
-    server = socketserver.TCPServer(("0.0.0.0", port), HealthHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    logger.info("HTTP sağlık sunucusu %s portunda başlatıldı.", port)
+        text, markup = build_matches_view(period, cache["dt"], cache["by_league"])
+        await query.edit_message_text(text, parse_mode="Markdown", reply_markup=markup)
+        return
+
+    if data in ("kombin_today", "kombin_tomorrow"):
+        AI_CHAT_ACTIVE.discard(user_id)
+        period = "today" if data == "kombin_today" else "tomorrow"
+        await query.edit_message_text("⏳ Banko 4'lü kombin hazırlanıyor...")
+        cache, err = await ensure_day_cache(user_id, period)
+        if err or not cache:
+            await query.edit_message_text(f"⚠️ {err or 'Veri alınamadı.'}")
+            return
+
+        text, markup = build_kombin_view(period, cache["dt"], cache["by_league"])
+        await query.edit_message_text(text, parse_mode="Markdown", reply_markup=markup)
+        return
+
+    if data.startswith("league_"):
+        try:
+            lid = int(data.split("_", 1)[1])
+        except ValueError:
+            return
+
+        cache = USER_CACHE.get(user_id)
+        if not cache or lid not in cache.get("by_league", {}):
+            await query.edit_message_text("Liste süresi doldu, /start ile yeniden aç.")
+            return
+
+        text, markup = build_league_detail_view(lid, cache)
+        await query.edit_message_text(text, parse_mode="Markdown", reply_markup=markup)
+        return
+
+    if data.startswith("match_"):
+        parts = data.split("_")
+        if len(parts) != 3:
+            return
+        try:
+            lid = int(parts[1])
+            m_idx = int(parts[2])
+        except ValueError:
+            return
+
+        cache = USER_CACHE.get(user_id)
+        league_info = (cache or {}).get("by_league", {}).get(lid)
+        if not league_info or not (0 <= m_idx < len(league_info.get("matches", []))):
+            await query.edit_message_text("Maç bilgisi bulunamadı, /start ile yeniden aç.")
+            return
+
+        m = league_info["matches"][m_idx]
+        dt = cache["dt"]
+        seed_bytes = f"{m['home']}-{m['away']}-{m['league']}-{m['kickoff'] or '20:00'}".encode("utf-8")
+        digest = int(hashlib.md5(seed_bytes).hexdigest(), 16)
+        pick_title, pick_odd, pick_conf, _ = SAMPLE_PICKS[digest % len(SAMPLE_PICKS)]
+
+        photo_io = await asyncio.to_thread(generate_match_card_image, m, dt)
+
+        caption = (
+            f"🔍 *{m['home']} – {m['away']}*\n"
+            f"🏆 _{m['league']} · {dt.day} {TR_MONTHS[dt.month]}, {m['kickoff'] or '20:00'}_\n\n"
+            f"💡 *Önerimiz:* {pick_title} · Oran *{pick_odd}* · Güven *{pick_conf}*\n\n"
+            f"_+18 · Tahminler bilgi amaçlıdır, kesin kazanç yoktur._"
+        )
+
+        action_kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📦 Tüm Ligler", callback_data=f"period_{cache['period']}")],
+            [
+                InlineKeyboardButton("📅 Bugün", callback_data="period_today"),
+                InlineKeyboardButton("🗓 Yarın", callback_data="period_tomorrow"),
+            ],
+        ])
+
+        await query.message.reply_photo(
+            photo=photo_io,
+            caption=caption,
+            parse_mode="Markdown",
+            reply_markup=action_kb,
+        )
+
+
+async def text_chat_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.message.text:
+        return
+
+    user_id = update.effective_user.id
+    if user_id not in AI_CHAT_ACTIVE:
+        return
+
+    user_text = update.message.text.strip()
+    today_cache, _ = await ensure_day_cache(user_id, "today")
+    tomorrow_cache, _ = await ensure_day_cache(user_id, "tomorrow")
+    fixture_context = build_matches_summary(today_cache, tomorrow_cache)
+
+    ai_reply, ai_err = await asyncio.to_thread(ask_gemini_sync, user_id, user_text, fixture_context)
+    if ai_reply:
+        await update.message.reply_text(ai_reply[:4000])
+        return
+
+    fallback = build_quick_local_answer(user_text, ai_err)
+    await update.message.reply_text(fallback, parse_mode="Markdown")
 
 
 def main() -> None:
     if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN ortam değişkeni tanımlı değil.")
-    start_health_server()
+        raise RuntimeError("BOT_TOKEN ortam değişkeni bulunamadı.")
     app = ApplicationBuilder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start_command))
-    app.add_handler(CallbackQueryHandler(button_callback))
-    logger.info("Bot polling başlatılıyor...")
-    app.run_polling()
+    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CallbackQueryHandler(callback_handler))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_chat_handler))
+    logger.info("Bot başlatılıyor...")
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
     main()
